@@ -46,7 +46,7 @@ const EMERG_BPS = 200; // emergency exit: sell 100% when the close is 2% below t
 const PEAK_W = 32; // dip reference: peak close over the previous 32 candles (8 h)
 const EMA_LEN = 48; // slow EMA: 48 candles (12 h)
 const WARMUP = 16; // lines per asset before any buy (let the EMA settle)
-const HOLD = '{"action":"hold"}\n';
+const HOLD_OUT = '{"action":"hold"}';
 
 const value = (qty: bigint, price: bigint): bigint => (qty * price) / PBTC;
 const afterFee = (x: bigint): bigint => (x * (BPS - FEE_BPS)) / BPS;
@@ -112,9 +112,9 @@ function decide(line: string): string {
   try {
     c = JSON.parse(line);
   } catch {
-    return HOLD.trimEnd();
+    return HOLD_OUT;
   }
-  if (c === null || typeof c !== 'object') return HOLD.trimEnd();
+  if (c === null || typeof c !== 'object') return HOLD_OUT;
   const { asset, t, open, close } = c;
   if (
     typeof asset !== 'string' ||
@@ -124,7 +124,7 @@ function decide(line: string): string {
     !/^[0-9]{1,20}$/.test(open) ||
     !/^[0-9]{1,20}$/.test(close)
   ) {
-    return HOLD.trimEnd();
+    return HOLD_OUT;
   }
   const a = asset as string;
   const tt = t as number;
@@ -148,7 +148,11 @@ function decide(line: string): string {
         }
       } else {
         btc += afterFee(value(p.amount, o));
-        qty.set(a, qty.get(a)! - p.amount);
+        // The replay sells at most the whole position; clamp so a mirror
+        // that drifted a hair above the replay's quantity can never go
+        // negative here (its sell still closes the position either way).
+        const q = qty.get(a)!;
+        qty.set(a, q - p.amount > 0n ? q - p.amount : 0n);
       }
     }
   }
@@ -184,29 +188,29 @@ function decide(line: string): string {
       s.gated = true;
       return '{"action":"sell","pct":100}';
     }
-    return HOLD.trimEnd();
+    return HOLD_OUT;
   }
 
   // Flat: no buys during warmup, and none while gated after an emergency exit.
-  if (s.n <= WARMUP) return HOLD.trimEnd();
+  if (s.n <= WARMUP) return HOLD_OUT;
   if (s.gated) {
     if (k > emaPrice) s.gated = false;
-    else return HOLD.trimEnd();
+    else return HOLD_OUT;
   }
 
   // Dip-buy: the close is DIP_BPS below the peak close of the previous
   // PEAK_W candles, and the candle closed up (the dip is bouncing).
   const hist = s.closes.slice(0, -1).slice(-PEAK_W);
-  if (hist.length < PEAK_W) return HOLD.trimEnd();
+  if (hist.length < PEAK_W) return HOLD_OUT;
   let peak = hist[0]!;
   for (const x of hist) if (x > peak) peak = x;
-  if (k * BPS > peak * (BPS - BigInt(DIP_BPS))) return HOLD.trimEnd();
-  if (!(k > o)) return HOLD.trimEnd();
+  if (k * BPS > peak * (BPS - BigInt(DIP_BPS))) return HOLD_OUT;
+  if (!(k > o)) return HOLD_OUT;
 
   // One 50% leg, only when the mirrored BTC covers it with a 1% margin.
   const want = (E * BigInt(BUY_PCT)) / 100n;
-  if (want <= 0n) return HOLD.trimEnd();
-  if ((want * 101n) / 100n > btc - pendingBuySpend()) return HOLD.trimEnd();
+  if (want <= 0n) return HOLD_OUT;
+  if ((want * 101n) / 100n > btc - pendingBuySpend()) return HOLD_OUT;
   pending.set(a, { side: 'buy', t: tt, amount: want });
   s.entry = k;
   s.peak = k;
